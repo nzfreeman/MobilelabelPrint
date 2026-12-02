@@ -89,7 +89,24 @@ data class PrintArea(
     val fontPt: Float = 0f,
     val bold: Boolean = true,
     val centered: Boolean = false,
-)
+    /** true면 글자 대신 그림(PDF·PNG·JPG에서 가져온 것)을 이 영역에 맞춰 찍는다. */
+    val image: Boolean = false,
+    /** 앱 안에 저장한 그림 파일(PNG) 경로. */
+    val imagePath: String = "",
+    /** 가져온 원본 파일 이름(PDF면 쪽 번호 포함). 화면 표시용. */
+    val imageName: String = "",
+    /** FIT_CONTAIN, FIT_COVER, FIT_STRETCH */
+    val imageFit: Int = FIT_CONTAIN,
+    /** 그림 둘레의 흰 여백을 잘라 내고 맞춘다. */
+    val trimWhite: Boolean = true,
+    /** 사진처럼 회색이 많은 그림은 점 밀도로 표현(디더링). false면 기준값으로 검정/흰색만. */
+    val dither: Boolean = false,
+    /** 이 밝기(0~255)보다 어두운 곳을 검정으로 찍는다. 클수록 진하게 나온다. */
+    val threshold: Int = 128,
+) {
+    /** 실제로 그림을 찍는 영역인지. */
+    val hasImage get() = image && imagePath.isNotBlank()
+}
 
 data class LabelTemplate(
     val id: String,

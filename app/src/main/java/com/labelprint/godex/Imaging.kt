@@ -9,9 +9,12 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
+import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -156,17 +159,171 @@ object Imaging {
     fun areaDots(a: PrintArea, dpi: Int): Pair<Int, Int> =
         Ezpl.dots(a.wMm, dpi).coerceIn(8, 6000) to Ezpl.dots(a.hMm, dpi).coerceIn(8, 6000)
 
-    /** 영역 하나를 그 크기의 비트맵으로 그린다. */
+    /** 영역 하나를 그 크기의 비트맵으로 그린다. 그림 영역이면 그림을 흑백으로 맞춰 그린다. */
     fun renderArea(t: LabelTemplate, a: PrintArea, lines: List<String>, dpi: Int): Rendered {
         val (aw, ah) = areaDots(a, dpi)
+        if (a.image) return renderImage(aw, ah, a)
         return renderText(aw, ah, lines, t.options.copy(fontPt = a.fontPt, bold = a.bold, centered = a.centered), dpi)
+    }
+
+    /** 이 영역에 찍을 것이 있는지. */
+    fun hasContent(a: PrintArea, lines: List<String>): Boolean = a.hasImage || lines.isNotEmpty()
+
+    // ───────── 그림(PDF·PNG·JPG) ─────────
+
+    /** 가져온 그림의 긴 변 최대 픽셀. 300dpi에서 약 250mm라 라벨보다 충분히 크다. */
+    private const val IMPORT_MAX_SIDE = 3000
+
+    /** PdfRenderer가 파일 핸들을 닫는다. 만들다 실패하면 여기서 닫는다. */
+    private fun openPdf(f: File): PdfRenderer {
+        val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        return try { PdfRenderer(fd) } catch (e: Exception) { fd.close(); throw e }
+    }
+
+    /** PDF의 쪽 수. 읽지 못하면 0. */
+    fun pdfPageCount(file: File): Int = try {
+        openPdf(file).use { it.pageCount }
+    } catch (e: Exception) { 0 }
+
+    /**
+     * PDF 한 쪽을 300dpi 정도(긴 변 최대 3000px)로 흰 바탕에 그려 PNG로 저장한다.
+     * 오류가 나면 그 이유를 돌려주고, 성공하면 null.
+     */
+    fun importPdfPage(src: File, page: Int, dest: File): String? = try {
+        openPdf(src).use { pdf ->
+                if (page !in 0 until pdf.pageCount) return "PDF에 ${page + 1}쪽이 없습니다."
+                pdf.openPage(page).use { p ->
+                    // PDF 크기 단위는 1/72인치. 300dpi로 그리되 너무 크면 줄인다.
+                    var scale = 300f / 72f
+                    val longSide = max(p.width, p.height) * scale
+                    if (longSide > IMPORT_MAX_SIDE) scale *= IMPORT_MAX_SIDE / longSide
+                    val w = (p.width * scale).toInt().coerceAtLeast(1)
+                    val h = (p.height * scale).toInt().coerceAtLeast(1)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(Color.WHITE)
+                    p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                    savePng(bmp, dest)
+                    bmp.recycle()
+                    null
+                }
+        }
+    } catch (e: SecurityException) {
+        "암호가 걸린 PDF는 열 수 없습니다."
+    } catch (e: Exception) {
+        "PDF를 읽지 못했습니다: ${e.message ?: e.javaClass.simpleName}"
+    }
+
+    /** PNG·JPG를 사진 방향(EXIF)대로 세우고, 투명한 곳은 흰색으로 채워 PNG로 저장한다. 실패하면 이유. */
+    fun importImage(src: File, dest: File): String? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(src.path, bounds)
+        if (bounds.outWidth <= 0) return "그림 파일을 읽지 못했습니다. PDF, PNG, JPG만 됩니다."
+        var sample = 1
+        while (max(bounds.outWidth, bounds.outHeight) / sample > IMPORT_MAX_SIDE * 2) sample *= 2
+        val raw = BitmapFactory.decodeFile(src.path, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: return "그림 파일을 읽지 못했습니다."
+        val deg = exifRotation(src)
+        val longSide = max(raw.width, raw.height)
+        val scale = if (longSide > IMPORT_MAX_SIDE) IMPORT_MAX_SIDE.toFloat() / longSide else 1f
+        val m = Matrix().apply { postScale(scale, scale); postRotate(deg.toFloat()) }
+        val turned = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        val out = Bitmap.createBitmap(turned.width, turned.height, Bitmap.Config.ARGB_8888)
+        Canvas(out).apply { drawColor(Color.WHITE); drawBitmap(turned, 0f, 0f, null) }
+        savePng(out, dest)
+        out.recycle()
+        return null
+    }
+
+    private fun exifRotation(f: File): Int = try {
+        when (ExifInterface(f.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> 0
+        }
+    } catch (e: Exception) { 0 }
+
+    private fun savePng(bmp: Bitmap, dest: File) {
+        dest.parentFile?.mkdirs()
+        FileOutputStream(dest).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** 읽어 둔 그림과 흰 여백을 뺀 범위. 미리보기가 자주 다시 그려지므로 몇 개만 기억해 둔다. */
+    private class Source(val bmp: Bitmap, val content: ImageFit.Box?)
+    private val sources = object : LinkedHashMap<String, Source>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Source>?) = size > 4
+    }
+
+    private fun source(path: String): Source? = synchronized(sources) {
+        sources[path] ?: run {
+            val bmp = BitmapFactory.decodeFile(path) ?: return null
+            // 여백 찾기는 작게 줄인 그림으로 한다.
+            val step = max(1, max(bmp.width, bmp.height) / 600)
+            val sw = (bmp.width / step).coerceAtLeast(1)
+            val sh = (bmp.height / step).coerceAtLeast(1)
+            val small = Bitmap.createScaledBitmap(bmp, sw, sh, true)
+            val px = IntArray(sw * sh)
+            small.getPixels(px, 0, sw, 0, 0, sw, sh)
+            if (small !== bmp) small.recycle()
+            val c = ImageFit.contentBounds(px, sw, sh)?.let { b ->
+                val fx = bmp.width.toFloat() / sw
+                val fy = bmp.height.toFloat() / sh
+                // 줄이면서 잘린 가장자리를 위해 1칸씩 넉넉히 잡는다.
+                ImageFit.Box(
+                    max(0f, (b.l - 1) * fx), max(0f, (b.t - 1) * fy),
+                    minOf(bmp.width.toFloat(), (b.r + 1) * fx), minOf(bmp.height.toFloat(), (b.b + 1) * fy),
+                )
+            }
+            Source(bmp, c).also { sources[path] = it }
+        }
+    }
+
+    /** 그림의 가로/세로 비율(흰 여백을 자르는 설정이면 자른 뒤). 읽지 못하면 null. */
+    fun imageAspect(a: PrintArea): Float? {
+        if (a.imagePath.isBlank()) return null
+        val src = source(a.imagePath) ?: return null
+        val box = (if (a.trimWhite) src.content else null) ?: ImageFit.Box(0f, 0f, src.bmp.width.toFloat(), src.bmp.height.toFloat())
+        return if (box.h > 0f) box.w / box.h else null
+    }
+
+    /** 원본을 반씩 줄여 목표 크기의 두 배 안쪽으로 만든다. 한 번에 크게 줄이면 가는 선이 끊긴다. */
+    private fun shrinkToward(b: Bitmap, src: Rect, tw: Int, th: Int): Pair<Bitmap, Rect> {
+        var bmp = Bitmap.createBitmap(b, src.left, src.top, src.width(), src.height())
+        while (bmp.width / 2 >= tw * 2 && bmp.height / 2 >= th * 2) {
+            val next = Bitmap.createScaledBitmap(bmp, bmp.width / 2, bmp.height / 2, true)
+            if (bmp !== b) bmp.recycle()
+            bmp = next
+        }
+        return bmp to Rect(0, 0, bmp.width, bmp.height)
+    }
+
+    /** 그림을 영역 크기(dot)에 맞춰 흰 바탕에 그리고 흑백으로 바꾼다. */
+    fun renderImage(w: Int, h: Int, a: PrintArea): Rendered {
+        val bmp = Bitmap.createBitmap(w.coerceAtLeast(8), h.coerceAtLeast(8), Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawColor(Color.WHITE)
+        val src = if (a.imagePath.isBlank()) null else source(a.imagePath)
+        if (src == null) return Rendered(bmp, 0f, a.imagePath.isBlank())
+        val full = ImageFit.Box(0f, 0f, src.bmp.width.toFloat(), src.bmp.height.toFloat())
+        val box = if (a.trimWhite) src.content ?: full else full
+        val dst = ImageFit.place(box.w, box.h, bmp.width.toFloat(), bmp.height.toFloat(), a.imageFit)
+        val srcRect = Rect(box.l.toInt(), box.t.toInt(), box.r.toInt().coerceAtLeast(box.l.toInt() + 1),
+            box.b.toInt().coerceAtLeast(box.t.toInt() + 1))
+        val (part, partRect) = shrinkToward(src.bmp, srcRect, dst.w.toInt().coerceAtLeast(1), dst.h.toInt().coerceAtLeast(1))
+        c.drawBitmap(part, partRect, RectF(dst.l, dst.t, dst.r, dst.b), Paint().apply { isFilterBitmap = true })
+        if (part !== src.bmp) part.recycle()
+        val px = IntArray(bmp.width * bmp.height)
+        bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        val mono = ImageFit.toMono(px, bmp.width, bmp.height, a.threshold, a.dither)
+        bmp.setPixels(mono, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        return Rendered(bmp, 0f, true)
     }
 
     /** 인쇄 작업 데이터를 만든다. 내용이 없는 영역은 건너뛴다. */
     fun buildJob(t: LabelTemplate, s: PrinterSettings, batch: String, mfg: String, bb: String, count: Int): ByteArray {
         val graphics = t.areas.mapNotNull { a ->
             val lines = Ezpl.areaLines(a, batch, mfg, bb, t.options, t.picks)
-            if (lines.isEmpty()) return@mapNotNull null
+            if (!hasContent(a, lines)) return@mapNotNull null
             require(Ezpl.printAreaProblem(t, a, s.dpi) == null) { "위치 보정 후 인쇄 영역이 라벨 밖으로 나갑니다." }
             val rotated = rotate(renderArea(t, a, lines, s.dpi).bmp, t.rotation)
             val p = Ezpl.areaPlacement(t, a, s.dpi)
@@ -200,7 +357,7 @@ object Imaging {
                 RectF(p.x * dotScale, p.y * dotScale, (p.x + p.w) * dotScale, (p.y + p.h) * dotScale)
             } else RectF(a.xMm * scale, a.yMm * scale, (a.xMm + a.wMm) * scale, (a.yMm + a.hMm) * scale)
             val lines = Ezpl.areaLines(a, batch, mfg, bb, t.options, t.picks)
-            val r = if (lines.isEmpty() || a.wMm <= 0f || a.hMm <= 0f) null else renderArea(t, a, lines, dpi)
+            val r = if (!hasContent(a, lines) || a.wMm <= 0f || a.hMm <= 0f) null else renderArea(t, a, lines, dpi)
             if (r != null) {
                 val image = if (printerView) rotate(r.bmp, Ezpl.printRotation(t)) else r.bmp
                 c.drawBitmap(image, null, dst, draw)

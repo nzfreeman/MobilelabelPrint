@@ -320,7 +320,10 @@ internal fun PrintScreen(
     val n = count.toIntOrNull() ?: 0
     val badSize = t.areas.indices.firstOrNull { Ezpl.printAreaProblem(t, t.areas[it], settings.dpi) != null }
     val badFit = preview?.areas?.indexOfFirst { it != null && !it.fits }?.takeIf { it >= 0 }
-    val ready = t.areas.isNotEmpty() && (!needBatch || batch.isNotBlank()) && (!needBb || bb.isNotBlank()) &&
+    // 그림 영역인데 파일을 고르지 않았거나 파일이 없어졌으면 인쇄하지 않는다.
+    val noImage = Ezpl.missingImage(t)
+        ?: t.areas.indices.firstOrNull { t.areas[it].hasImage && !java.io.File(t.areas[it].imagePath).exists() }
+    val ready = noImage == null && t.areas.isNotEmpty() && (!needBatch || batch.isNotBlank()) && (!needBb || bb.isNotBlank()) &&
         n in 1..9999 && !busy && offsetsValid && badSize == null && badFit == null
     val (designW, designH) = Ezpl.designSize(t)
 
@@ -457,7 +460,7 @@ internal fun PrintScreen(
             valueRange = -0.1f..0.3f,
         )
         t.areas.forEachIndexed { i, a ->
-            key(t.id, i) {
+            if (!a.image) key(t.id, i) {
                 NumField(
                     "영역 ${i + 1} 글자 크기 pt (0 = 영역에 꽉 차게)", fmt(a.fontPt),
                     Modifier.fillMaxWidth(), decimal = true,
@@ -545,6 +548,7 @@ internal fun PrintScreen(
             // 버튼이 눌리지 않는 이유를 정확히 알려 준다.
             val why = when {
                 t.areas.isEmpty() -> "'라벨 설정'에서 인쇄 영역을 먼저 만드세요."
+                noImage != null -> "인쇄 영역 ${noImage + 1}의 그림 파일이 없습니다. '라벨 설정'에서 파일을 다시 고르세요."
                 badSize != null -> "인쇄 영역 ${badSize + 1}이 라벨 밖으로 나갑니다. 위치 보정이나 '라벨 설정'을 확인하세요."
                 needBatch && batch.isBlank() -> "배치번호를 입력하세요."
                 needBb && bb.isBlank() -> "Best Before를 입력하세요."

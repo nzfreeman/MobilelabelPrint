@@ -220,7 +220,7 @@ object Ezpl {
         a: PrintArea, batch: String, mfg: String, bb: String, o: PrintOptions,
         picks: Map<String, String> = emptyMap(),
     ): List<String> {
-        if (a.text.isBlank()) return emptyList()
+        if (a.image || a.text.isBlank()) return emptyList()
         val out = templateLines(a.text, batch, mfg, bb, o, picks)
         return if (out.any { it.isNotBlank() }) out else emptyList()
     }
@@ -269,7 +269,35 @@ object Ezpl {
 
     /** 어느 영역이든 {key} 자리를 쓰는지. key는 batch, mfg, bb. */
     fun uses(t: LabelTemplate, key: String): Boolean =
-        t.areas.any { it.text.contains("{$key}", ignoreCase = true) }
+        t.areas.any { !it.image && it.text.contains("{$key}", ignoreCase = true) }
+
+    /** 영역을 라벨 전체로 넓힌다. */
+    fun fullLabelArea(a: PrintArea, t: LabelTemplate): PrintArea {
+        val (dw, dh) = designSize(t)
+        // 반올림으로 라벨 밖으로 나가지 않게 내림한다.
+        return a.copy(xMm = 0f, yMm = 0f, wMm = floor1(dw), hMm = floor1(dh))
+    }
+
+    /**
+     * 그림의 가로/세로 비율(aspect)에 맞춰 영역 크기를 바꾼다. 왼쪽 위 위치는 그대로 두고,
+     * 가로를 지킨 채 세로를 맞추다가 라벨 아래로 나가면 세로를 남은 만큼으로 줄이고 가로를 맞춘다.
+     */
+    fun fitAreaToAspect(a: PrintArea, aspect: Float, dw: Float, dh: Float): PrintArea {
+        if (aspect <= 0f || !aspect.isFinite()) return a
+        var w = minOf(a.wMm, dw - a.xMm)
+        var h = w / aspect
+        if (a.yMm + h > dh) {
+            h = dh - a.yMm
+            w = h * aspect
+        }
+        return a.copy(wMm = floor1(w).coerceAtLeast(0.1f), hMm = floor1(h).coerceAtLeast(0.1f))
+    }
+
+    private fun floor1(v: Float): Float = kotlin.math.floor(v * 10f + 1e-3f) / 10f
+
+    /** 그림 영역인데 아직 파일을 고르지 않았으면 그 번호(0부터). 없으면 null. */
+    fun missingImage(t: LabelTemplate): Int? =
+        t.areas.indices.firstOrNull { t.areas[it].image && t.areas[it].imagePath.isBlank() }
 
     /** 영역이 라벨 안에 들어가는지 확인한다. 문제가 없으면 null. */
     fun areaProblem(t: LabelTemplate, a: PrintArea): String? {

@@ -9,6 +9,15 @@ import java.io.File
 class Store(context: Context) {
     private val dir = context.filesDir
     val imageDir = File(dir, "images").apply { mkdirs() }
+
+    /** 인쇄 영역에 찍을 그림(PDF·PNG·JPG에서 가져와 PNG로 저장). */
+    val areaImageDir = File(imageDir, "areas").apply { mkdirs() }
+
+    /** 어느 라벨도 쓰지 않는 영역 그림 파일을 지운다(설정 복사로 여러 라벨이 같은 파일을 쓸 수 있다). */
+    fun cleanAreaImages(labels: List<LabelTemplate>) {
+        val used = labels.flatMap { t -> t.areas.map { File(it.imagePath).name } }.toSet()
+        areaImageDir.listFiles()?.forEach { if (it.name !in used) it.delete() }
+    }
     private val labelsFile = File(dir, "labels.json")
     private val settingsFile = File(dir, "settings.json")
 
@@ -159,7 +168,10 @@ class Store(context: Context) {
                         .put("x", a.xMm.toDouble()).put("y", a.yMm.toDouble())
                         .put("w", a.wMm.toDouble()).put("h", a.hMm.toDouble())
                         .put("text", a.text).put("fontPt", a.fontPt.toDouble())
-                        .put("bold", a.bold).put("centered", a.centered))
+                        .put("bold", a.bold).put("centered", a.centered)
+                        .put("image", a.image).put("imagePath", a.imagePath).put("imageName", a.imageName)
+                        .put("imageFit", a.imageFit).put("trimWhite", a.trimWhite)
+                        .put("dither", a.dither).put("threshold", a.threshold))
                 }
             })
             .put("options", JSONObject()
@@ -224,6 +236,10 @@ class Store(context: Context) {
                 wMm = it.optDouble("w", d0.wMm.toDouble()).toFloat(), hMm = it.optDouble("h", d0.hMm.toDouble()).toFloat(),
                 text = it.optString("text", ""), fontPt = it.optDouble("fontPt", 0.0).toFloat(),
                 bold = it.optBoolean("bold", true), centered = it.optBoolean("centered", false),
+                image = it.optBoolean("image", false), imagePath = it.optString("imagePath", ""),
+                imageName = it.optString("imageName", ""), imageFit = it.optInt("imageFit", FIT_CONTAIN),
+                trimWhite = it.optBoolean("trimWhite", true), dither = it.optBoolean("dither", false),
+                threshold = it.optInt("threshold", 128),
             )
         }
         val pj = j.optJSONObject("picks")

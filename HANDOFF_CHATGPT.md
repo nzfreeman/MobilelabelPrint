@@ -2,7 +2,18 @@
 
 아래 내용을 읽고 이 안드로이드 앱을 이어서 수정해 주세요. 답변과 앱 안의 문구는 한국어로 써 주세요.
 
-## 최신 상태: v1.10 (2026-11-12, 아래 과거 기록보다 우선)
+## 최신 상태: v1.11 (2026-12-02, 아래 과거 기록보다 우선)
+
+- 사용자가 v1.10 인쇄가 잘 된다고 확인. PDF·PNG·JPG를 라벨 영역에 맞춰 인쇄하는 기능을 요청.
+- v1.11: 인쇄 영역마다 "글자 / 그림 (PDF·PNG·JPG)"을 고름. `PrintArea`에 `image, imagePath, imageName, imageFit, trimWhite, dither, threshold` 추가(Store에 저장, 예전 데이터는 글자 영역으로 읽힘).
+  - 파일 고르기는 안드로이드 문서 선택기(`rememberFilePicker`, OpenDocument)라 폰 저장소·다운로드·구글 드라이브 모두 됨. 종류는 파일 앞부분으로 판별(`ImageFit.kindOf`).
+  - PDF는 `PdfRenderer`로 고른 쪽을 300dpi(긴 변 최대 3000px) 흰 바탕 PNG로 바꿔 `files/images/areas/`에 저장. PNG·JPG도 EXIF 회전 반영, 투명은 흰색으로 채워 PNG로 저장. 여러 쪽이면 쪽 선택 창.
+  - 인쇄 때 `Imaging.renderImage`가 영역 크기(dot)에 맞춰 그림(맞춤: 비율 유지/꽉 채우기/늘리기, 흰 여백 자동 자르기)을 그리고 `ImageFit.toMono`로 흑백(기준값 또는 Floyd–Steinberg 디더링, 진하기 40~230)으로 바꿈. 이후 회전·거꾸로·위치 보정·EZPL `Q` 전송은 글자 영역과 같은 경로.
+  - 라벨 설정에 "라벨 전체를 영역으로", "그림 비율로 영역 맞추기"(`Ezpl.fullLabelArea`, `Ezpl.fitAreaToAspect`) 버튼과 흑백 미리보기.
+  - 그림 영역은 배치번호·Best Before 필수 조건에서 빠짐(`Ezpl.uses`). 파일이 없으면 저장·인쇄를 막음(`Ezpl.missingImage`). 안 쓰는 그림 파일은 `Store.cleanAreaImages`가 정리(설정 복사로 여러 라벨이 같은 파일을 쓸 수 있어 참조를 확인).
+  - 단위 테스트 47개 통과(새 `ImageFitTest` 13개). 실제 폰·프린터 인쇄는 사용자 확인 필요.
+
+## 이전 상태: v1.10 (2026-11-12)
 
 - 사용자가 v1.9 거꾸로 인쇄 적용 시 인쇄됨을 확인. Windows 설정 사진은 용지 폭47mm/길이300mm, Portrait 180°. 앱에서 전체 인쇄 위치를 이동하도록 요청.
 - v1.10: `LabelTemplate.printOffsetXmm/printOffsetYmm` 기본0. 인쇄 화면에서 0.1/0.5/1mm 화살표 이동 또는 부호 있는 mm 직접 입력, 즉시 라벨별 저장/초기화. 회전 후 프린터 좌표(미리보기 기준 오른쪽/아래가 양수)에 더함. 미리보기도 동일한 `areaPlacement`를 사용. 영역 밖으로 벗어나면 인쇄 차단. 기존 라벨 설정 복사 시 거꾸로 옵션과 보정값도 복사함.

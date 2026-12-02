@@ -6,6 +6,7 @@ import android.app.DatePickerDialog
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -106,18 +107,24 @@ private sealed interface Screen {
 @Composable
 internal fun App(store: Store) {
     var labels by remember { mutableStateOf(store.loadLabels()) }
+    // 저장하지 않고 나간 라벨 설정에서 가져온 그림 파일 등을 정리한다.
+    LaunchedEffect(Unit) { if (labels.isNotEmpty()) withContext(Dispatchers.IO) { store.cleanAreaImages(labels) } }
     var settings by remember { mutableStateOf(store.loadSettings()) }
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
 
     fun upsert(t: LabelTemplate) {
-        labels = if (labels.any { it.id == t.id }) labels.map { if (it.id == t.id) t else it } else labels + t
+        val old = labels.firstOrNull { it.id == t.id }
+        labels = if (old != null) labels.map { if (it.id == t.id) t else it } else labels + t
         store.saveLabels(labels)
+        // 그림을 바꾸거나 뺐으면 더는 쓰지 않는 그림 파일을 지운다.
+        if (old?.areas?.map { it.imagePath } != t.areas.map { it.imagePath }) store.cleanAreaImages(labels)
     }
 
     fun remove(t: LabelTemplate) {
         labels = labels.filter { it.id != t.id }
         store.saveLabels(labels)
         if (t.imagePath.isNotBlank()) File(t.imagePath).delete()
+        store.cleanAreaImages(labels)
     }
 
     fun updateSettings(s: PrinterSettings) {
@@ -340,6 +347,37 @@ internal fun rememberPhotoPicker(store: Store, onPhoto: (String?) -> Unit): Phot
             gallery = { pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
         )
     }
+}
+
+/** 인쇄 영역에 넣을 파일을 고른 결과. file은 앱 임시 폴더에 복사한 것, kind는 ImageFit.KIND_*. */
+internal class PickedFile(val file: File, val kind: String, val name: String)
+
+/**
+ * PDF·PNG·JPG 파일을 고른다. 안드로이드 파일 선택 화면이라 폰 저장소, 다운로드, 구글 드라이브 모두 고를 수 있다.
+ * 읽지 못했으면 null.
+ */
+@Composable
+internal fun rememberFilePicker(onPicked: (PickedFile?) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val done by rememberUpdatedState(onPicked)
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) scope.launch {
+            done(withContext(Dispatchers.IO) {
+                try {
+                    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "파일"
+                    val tmp = File(context.cacheDir, "picked/${UUID.randomUUID()}").apply { parentFile?.mkdirs() }
+                    context.contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                        ?: return@withContext null
+                    val head = ByteArray(8)
+                    val n = tmp.inputStream().use { it.read(head) }
+                    PickedFile(tmp, ImageFit.kindOf(head.copyOf(maxOf(n, 0))), name)
+                } catch (e: Exception) { null }
+            })
+        }
+    }
+    return remember { { open.launch(arrayOf("application/pdf", "image/png", "image/jpeg")) } }
 }
 
 /** 시트에서 읽은 배치 목록에서 한 줄을 고른다. */
