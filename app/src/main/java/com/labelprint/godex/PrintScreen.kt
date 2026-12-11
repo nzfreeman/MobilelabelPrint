@@ -22,6 +22,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -210,7 +211,11 @@ internal fun LogScreen(logs: List<PrintLog>, onClear: () -> Unit, onBack: () -> 
             LazyColumn {
                 items(logs.asReversed()) { e ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                        Text("${logTime(e.time)} · ${e.labelName} · ${e.count}장", fontWeight = FontWeight.Bold)
+                        Text("${logTime(e.time)} · ${e.labelName} · ${logCount(e)}", fontWeight = FontWeight.Bold)
+                        if (e.uncertain > 0) {
+                            Text("${e.uncertain}장은 찍혔는지 확인되지 않음", color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
                         Text(
                             listOfNotNull(
                                 e.batch.takeIf { it.isNotBlank() }?.let { "Batch $it" },
@@ -237,6 +242,13 @@ internal fun LogScreen(logs: List<PrintLog>, onClear: () -> Unit, onBack: () -> 
     }
 }
 
+/** 기록 한 줄의 장수 표시. 한 장씩 확인한 기록은 실제 장수, 아니면 보낸 장수. */
+internal fun logCount(e: PrintLog): String = when {
+    !e.verified -> "${e.count}장 보냄"
+    e.count == e.requested -> "${e.count}장 찍음"
+    else -> "${e.count}장 찍음 (요청 ${e.requested}장)"
+}
+
 internal fun fmt(v: Float): String = if (v == v.toInt().toFloat()) v.toInt().toString() else v.toString()
 
 /** mm 값 표시용: 소수 첫째 자리까지. */
@@ -257,6 +269,7 @@ internal fun PrintScreen(
     onRefreshBatches: suspend () -> String,
     onTemplate: (LabelTemplate) -> Unit,
     onPrinted: (PrintLog) -> Unit,
+    onLogUpdate: (Long, (PrintLog) -> PrintLog) -> Unit,
     onSettings: (PrinterSettings) -> Unit,
     onEditArea: () -> Unit,
     onBack: () -> Unit,
@@ -326,6 +339,142 @@ internal fun PrintScreen(
     val ready = noImage == null && t.areas.isNotEmpty() && (!needBatch || batch.isNotBlank()) && (!needBb || bb.isNotBlank()) &&
         n in 1..9999 && !busy && offsetsValid && badSize == null && badFit == null
     val (designW, designH) = Ezpl.designSize(t)
+
+    // ── 인쇄 실행 ──
+    var progressDone by remember { mutableStateOf(0) }
+    var progressTotal by remember { mutableStateOf(0) }
+    val stopFlag = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var stopAsked by remember { mutableStateOf(false) }
+    var pending by remember(t.id) { mutableStateOf<PendingPrint?>(null) }
+
+    /** 인쇄 영역에 내용이 넘치는지(넘치면 그 번호). */
+    fun overflowArea(): Int? = t.areas.indices.firstOrNull { i ->
+        val lines = Ezpl.areaLines(t.areas[i], batch, mfg, bb, o, pt.picks)
+        lines.isNotEmpty() && !Imaging.renderArea(t, t.areas[i], lines, settings.dpi).fits
+    }
+
+    fun directionNote(job: ByteArray): String {
+        val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(job).take(6).joinToString("") { "%02x".format(it.toInt() and 255) }
+        return "${if (pt.upsideDown) "거꾸로" else "기본"} (${Ezpl.printRotation(pt)}°), 보정 X ${mm(pt.printOffsetXmm)} / Y ${mm(pt.printOffsetYmm)} mm, 데이터 $fingerprint"
+    }
+
+    /** 모든 장을 한 번에 보낸다(예전 방식). 실제 찍힌 장수는 알 수 없다. */
+    fun printAll() {
+        busy = true
+        message = "프린터로 보내는 중…"
+        scope.launch {
+            var sentAt = 0L
+            var state = ""
+            message = withContext(Dispatchers.IO) {
+                try {
+                    val overflow = t.areas.indices.firstOrNull { i ->
+                        val lines = Ezpl.areaLines(t.areas[i], batch, mfg, bb, o, pt.picks)
+                        lines.isNotEmpty() && !Imaging.renderArea(t, t.areas[i], lines, settings.dpi).fits
+                    }
+                    val st = PrinterClient.status(settings)
+                    if (overflow != null) {
+                        "인쇄 영역 ${overflow + 1}에 내용이 들어가지 않아 인쇄하지 않았습니다."
+                    } else if (st.isNotBlank() && !Ezpl.isOk(st)) {
+                        "프린터 상태: ${Ezpl.statusText(st)}. 인쇄하지 않았습니다."
+                    } else {
+                        val job = Imaging.buildJob(pt, settings, batch, mfg, bb, n)
+                        val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(job).take(6).joinToString("") { "%02x".format(it.toInt() and 255) }
+                        val direction = "${if (pt.upsideDown) "거꾸로" else "기본"} (${Ezpl.printRotation(pt)}°), 보정 X ${mm(pt.printOffsetXmm)} / Y ${mm(pt.printOffsetYmm)} mm, 데이터 $fingerprint"
+                        PrinterClient.send(settings.ip, settings.port, job)
+                        sentAt = System.currentTimeMillis()
+                        // 인쇄 중(50)·처리 중(60)에는 묻지 않고, 다 찍을 만큼 기다린 뒤 확인한다.
+                        val perLabelMs = ((t.lengthMm + t.gapMm) / (settings.speed.coerceIn(2, 7) * 25.4f) * 1000).toLong()
+                        Thread.sleep((perLabelMs * n + 1500).coerceAtMost(20000))
+                        var after = try { PrinterClient.status(settings) } catch (e: Exception) { "" }
+                        var tries = 0
+                        while (Ezpl.isBusy(after) && tries < 15) {
+                            Thread.sleep(2000); tries++
+                            after = try { PrinterClient.status(settings) } catch (e: Exception) { "" }
+                        }
+                        state = "한 번에 보냄(실제 찍힌 장수는 확인 안 함). 출력 방향: $direction. 보낸 뒤 프린터 상태: ${Ezpl.statusText(after)}"
+                        if (after.isNotBlank() && !Ezpl.isOk(after)) {
+                            "${n}장을 보냈지만 프린터가 오류 상태입니다: ${Ezpl.statusText(after)}. $direction"
+                        } else {
+                            "${n}장을 프린터로 보냈습니다. (프린터 상태: ${Ezpl.statusText(after)}). $direction"
+                        }
+                    }
+                } catch (e: Exception) {
+                    "프린터에 연결하지 못했습니다 (${settings.ip}): ${e.message}"
+                }
+            }
+            // 프린터로 보낸 것은 뒤에 상태 확인이 실패했더라도 기록에 남긴다.
+            if (sentAt > 0L) onPrinted(PrintLog(sentAt, t.id, t.name, batch.trim(), mfg.trim(), bb.trim(), n, state))
+            busy = false
+        }
+    }
+
+    /**
+     * 한 장씩 보내고 확인한다. resume이 있으면 멈췄던 인쇄를 이어서 찍고 같은 기록에 더한다.
+     */
+    fun printCounted(toPrint: Int, resume: PendingPrint?) {
+        busy = true
+        stopFlag.set(false); stopAsked = false
+        progressDone = 0; progressTotal = toPrint
+        message = "프린터로 보내는 중…"
+        val requested = resume?.requested ?: toPrint
+        val before = resume?.printed ?: 0
+        val logTime = resume?.logTime ?: System.currentTimeMillis()
+        val logged = resume?.logged ?: false
+        val b = batch.trim(); val m = mfg.trim(); val bbv = bb.trim()
+        scope.launch {
+            var result: PrintCounter.Result? = null
+            var note = ""
+            val text = withContext(Dispatchers.IO) {
+                try {
+                    val overflow = overflowArea()
+                    if (overflow != null) return@withContext "인쇄 영역 ${overflow + 1}에 내용이 들어가지 않아 인쇄하지 않았습니다."
+                    val job = Imaging.buildJob(pt, settings, batch, mfg, bb, 1)
+                    note = "한 장씩 확인. 출력 방향: ${directionNote(job)}"
+                    val io = object : PrinterIo {
+                        override fun send(data: ByteArray) { PrinterClient.send(settings.ip, settings.port, data) }
+                        override fun status(): String = try { PrinterClient.status(settings) } catch (e: Exception) { "" }
+                        override fun sleep(ms: Long) = Thread.sleep(ms)
+                        override fun now(): Long = System.currentTimeMillis()
+                    }
+                    val r = PrintCounter(io, PrintCounter.labelMs(t, settings)).run(job, toPrint, { stopFlag.get() }) { done ->
+                        progressDone = done
+                    }
+                    result = r
+                    countedMessage(r, before, requested, settings.ip)
+                } catch (e: Exception) {
+                    "인쇄 데이터를 만들지 못했습니다: ${e.message}"
+                }
+            }
+            val r = result
+            if (r != null) {
+                val total = before + r.printed
+                val stopNote = if (r.stop == PrintCounter.Stop.DONE) "" else " · ${countedMessage(r, before, requested, settings.ip)}"
+                if (logged) {
+                    onLogUpdate(logTime) { it.copy(count = it.count + r.printed, uncertain = r.uncertain, note = note + stopNote) }
+                } else if (r.printed > 0 || r.uncertain > 0) {
+                    onPrinted(PrintLog(logTime, t.id, t.name, b, m, bbv, r.printed, note + stopNote, requested, r.uncertain, verified = true))
+                }
+                pending = if (r.stop == PrintCounter.Stop.DONE) null else PendingPrint(
+                    logTime, logged || r.printed > 0 || r.uncertain > 0, requested, total, r.uncertain,
+                )
+            }
+            message = text
+            busy = false
+            progressTotal = 0
+        }
+    }
+
+    /** 찍혔는지 모르는 한 장에 대한 사람의 답. */
+    fun answerUncertain(printedIt: Boolean) {
+        val p = pending ?: return
+        onLogUpdate(p.logTime) { it.copy(count = it.count + if (printedIt) 1 else 0, uncertain = 0) }
+        val next = p.copy(printed = p.printed + if (printedIt) 1 else 0, uncertain = 0)
+        pending = if (next.printed >= next.requested) null else next
+        message = if (printedIt) "${next.printed}번째 라벨을 찍힌 것으로 기록했습니다. 지금까지 ${next.printed} / ${next.requested}장."
+        else "그 라벨은 찍히지 않은 것으로 기록했습니다. 지금까지 ${next.printed} / ${next.requested}장."
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
         Header(t.name, onBack = onBack, action = { TextButton(onClick = onEditArea) { Text("라벨 설정") } })
@@ -491,59 +640,34 @@ internal fun PrintScreen(
             modifier = Modifier.width(160.dp),
         )
 
+        Check("한 장씩 확인하며 인쇄 (실제 찍힌 장수를 정확히 셈)", settings.countEach, enabled = !busy) {
+            onSettings(settings.copy(countEach = it))
+        }
+        Text(
+            if (settings.countEach) "한 장을 다 찍은 것을 프린터에 확인한 뒤 다음 장을 보냅니다. 중간에 멈추거나 오류가 나도 " +
+                "실제로 찍힌 장수가 기록에 남습니다. 한 번에 보낼 때보다 조금 느립니다."
+            else "모든 장을 한 번에 보냅니다. 빠르지만 중간에 멈추면 실제로 몇 장 찍혔는지 알 수 없습니다.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
         Spacer(Modifier.height(16.dp))
         Button(
             enabled = ready, modifier = Modifier.fillMaxWidth(),
             onClick = {
-                busy = true
-                message = "프린터로 보내는 중…"
-                scope.launch {
-                    var sentAt = 0L
-                    var state = ""
-                    message = withContext(Dispatchers.IO) {
-                        try {
-                            val overflow = t.areas.indices.firstOrNull { i ->
-                                val lines = Ezpl.areaLines(t.areas[i], batch, mfg, bb, o, pt.picks)
-                                lines.isNotEmpty() && !Imaging.renderArea(t, t.areas[i], lines, settings.dpi).fits
-                            }
-                            val st = PrinterClient.status(settings)
-                            if (overflow != null) {
-                                "인쇄 영역 ${overflow + 1}에 내용이 들어가지 않아 인쇄하지 않았습니다."
-                            } else if (st.isNotBlank() && !Ezpl.isOk(st)) {
-                                "프린터 상태: ${Ezpl.statusText(st)}. 인쇄하지 않았습니다."
-                            } else {
-                                val job = Imaging.buildJob(pt, settings, batch, mfg, bb, n)
-                                val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
-                                    .digest(job).take(6).joinToString("") { "%02x".format(it.toInt() and 255) }
-                                val direction = "${if (pt.upsideDown) "거꾸로" else "기본"} (${Ezpl.printRotation(pt)}°), 보정 X ${mm(pt.printOffsetXmm)} / Y ${mm(pt.printOffsetYmm)} mm, 데이터 $fingerprint"
-                                PrinterClient.send(settings.ip, settings.port, job)
-                                sentAt = System.currentTimeMillis()
-                                // 인쇄 중(50)·처리 중(60)에는 묻지 않고, 다 찍을 만큼 기다린 뒤 확인한다.
-                                val perLabelMs = ((t.lengthMm + t.gapMm) / (settings.speed.coerceIn(2, 7) * 25.4f) * 1000).toLong()
-                                Thread.sleep((perLabelMs * n + 1500).coerceAtMost(20000))
-                                var after = try { PrinterClient.status(settings) } catch (e: Exception) { "" }
-                                var tries = 0
-                                while (Ezpl.isBusy(after) && tries < 15) {
-                                    Thread.sleep(2000); tries++
-                                    after = try { PrinterClient.status(settings) } catch (e: Exception) { "" }
-                                }
-                                state = "출력 방향: $direction. 보낸 뒤 프린터 상태: ${Ezpl.statusText(after)}"
-                                if (after.isNotBlank() && !Ezpl.isOk(after)) {
-                                    "${n}장을 보냈지만 프린터가 오류 상태입니다: ${Ezpl.statusText(after)}. $direction"
-                                } else {
-                                    "${n}장을 프린터로 보냈습니다. (프린터 상태: ${Ezpl.statusText(after)}). $direction"
-                                }
-                            }
-                        } catch (e: Exception) {
-                            "프린터에 연결하지 못했습니다 (${settings.ip}): ${e.message}"
-                        }
-                    }
-                    // 프린터로 보낸 것은 뒤에 상태 확인이 실패했더라도 기록에 남긴다.
-                    if (sentAt > 0L) onPrinted(PrintLog(sentAt, t.id, t.name, batch.trim(), mfg.trim(), bb.trim(), n, state))
-                    busy = false
-                }
+                pending = null
+                if (settings.countEach) printCounted(n, null) else printAll()
             },
         ) { Text(if (n > 0) "${n}장 인쇄" else "인쇄") }
+        if (busy && progressTotal > 0) {
+            Text("${progressDone} / ${progressTotal}장 찍음", Modifier.padding(top = 8.dp), fontWeight = FontWeight.Bold)
+            LinearProgressIndicator(
+                progress = { progressDone.toFloat() / progressTotal }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            )
+            OutlinedButton(onClick = { stopFlag.set(true); stopAsked = true }, enabled = !stopAsked, modifier = Modifier.fillMaxWidth()) {
+                Text(if (stopAsked) "지금 찍는 장까지 찍고 멈추는 중…" else "지금 장까지 찍고 멈춤")
+            }
+        }
+        pending?.let { p -> PendingCard(p, busy, onAnswer = ::answerUncertain, onResume = { printCounted(p.requested - p.printed, p) }, onDrop = { pending = null }) }
         if (!ready && !busy) {
             // 버튼이 눌리지 않는 이유를 정확히 알려 준다.
             val why = when {
@@ -575,5 +699,63 @@ internal fun PrintScreen(
             },
             onClose = { showBatches = false },
         )
+    }
+}
+
+/**
+ * 멈춘 인쇄. logTime은 인쇄 기록의 시각(이어서 찍으면 같은 기록에 더한다), printed는 지금까지 확실히 찍힌 장수,
+ * uncertain은 찍혔는지 사람이 확인해야 하는 장수(0이나 1).
+ */
+internal data class PendingPrint(
+    val logTime: Long, val logged: Boolean, val requested: Int, val printed: Int, val uncertain: Int,
+)
+
+/** 한 장씩 확인하며 찍은 결과를 사람이 읽을 문장으로. before는 이번에 이어서 찍기 전까지 찍힌 장수. */
+internal fun countedMessage(r: PrintCounter.Result, before: Int, requested: Int, ip: String): String {
+    val total = before + r.printed
+    val head = "$total / ${requested}장 찍음"
+    return when (r.stop) {
+        PrintCounter.Stop.DONE -> "${requested}장을 모두 찍었습니다. (한 장씩 확인함)"
+        PrintCounter.Stop.USER -> "멈췄습니다. $head."
+        PrintCounter.Stop.NOT_READY ->
+            "프린터 상태: ${Ezpl.statusText(r.code)}. $head 뒤 멈췄습니다. 문제를 해결한 뒤 이어서 인쇄하세요."
+        PrintCounter.Stop.ERROR ->
+            "${total + 1}번째 라벨을 찍는 중 프린터가 멈췄습니다: ${Ezpl.statusText(r.code)}. 확실히 찍힌 것은 ${total}장입니다."
+        PrintCounter.Stop.NO_REPLY -> if (r.uncertain > 0)
+            "${total + 1}번째 라벨을 보낸 뒤 프린터가 응답하지 않습니다. 확실히 찍힌 것은 ${total}장입니다."
+        else "프린터가 응답하지 않아 보내지 않았습니다. $head."
+        PrintCounter.Stop.SEND_FAILED -> "프린터에 연결하지 못했습니다 ($ip). $head. ${r.code}"
+    }
+}
+
+/** 멈춘 인쇄의 결과와, 찍혔는지 모르는 한 장 확인, 남은 장 이어서 찍기. */
+@Composable
+private fun PendingCard(
+    p: PendingPrint, busy: Boolean, onAnswer: (Boolean) -> Unit, onResume: () -> Unit, onDrop: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(Modifier.padding(12.dp)) {
+            Text("실제로 찍힌 장수: ${p.printed} / ${p.requested}장", fontWeight = FontWeight.Bold)
+            if (p.uncertain > 0) {
+                Text(
+                    "${p.printed + 1}번째 라벨은 찍는 도중 프린터가 멈춰서, 끝까지 찍혔는지 앱이 알 수 없습니다. " +
+                        "먼저 프린터 문제를 해결하세요(해결하면 프린터가 그 라벨을 스스로 다시 찍을 수 있습니다). " +
+                        "프린터가 멈춘 뒤 마지막 라벨을 보고 답해 주세요.",
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 6.dp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { onAnswer(true) }, enabled = !busy) { Text("제대로 찍혔음") }
+                    OutlinedButton(onClick = { onAnswer(false) }, enabled = !busy) { Text("안 찍힘·불량") }
+                }
+            } else {
+                val rest = p.requested - p.printed
+                if (rest > 0) {
+                    Button(onClick = onResume, enabled = !busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                        Text("남은 ${rest}장 이어서 인쇄")
+                    }
+                }
+                TextButton(onClick = onDrop, enabled = !busy) { Text("이어서 찍지 않음") }
+            }
+        }
     }
 }

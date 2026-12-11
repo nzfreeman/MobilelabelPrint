@@ -45,6 +45,7 @@ class Store(context: Context) {
             leftMargin = j.optInt("leftMargin", d.leftMargin),
             stopPosition = j.optInt("stopPosition", d.stopPosition),
             invertBitmap = j.optBoolean("invert", d.invertBitmap),
+            countEach = j.optBoolean("countEach", d.countEach),
             driveFolderId = j.optString("driveFolderId", d.driveFolderId),
             driveApiKey = j.optString("driveApiKey", d.driveApiKey),
             sheetUrl = j.optString("sheetUrl", d.sheetUrl),
@@ -57,7 +58,7 @@ class Store(context: Context) {
             .put("ip", s.ip).put("port", s.port).put("dpi", s.dpi)
             .put("darkness", s.darkness).put("speed", s.speed).put("printMode", s.printMode)
             .put("leftMargin", s.leftMargin).put("stopPosition", s.stopPosition)
-            .put("invert", s.invertBitmap)
+            .put("invert", s.invertBitmap).put("countEach", s.countEach)
             .put("driveFolderId", s.driveFolderId).put("driveApiKey", s.driveApiKey)
             .put("sheetUrl", s.sheetUrl).put("batchPostUrl", s.batchPostUrl)
         settingsFile.writeText(j.toString())
@@ -128,6 +129,8 @@ class Store(context: Context) {
                 time = it.optLong("time"), labelId = it.optString("labelId"), labelName = it.optString("labelName"),
                 batch = it.optString("batch"), mfg = it.optString("mfg"), bb = it.optString("bb"),
                 count = it.optInt("count"), note = it.optString("note"),
+                requested = it.optInt("requested", it.optInt("count")), uncertain = it.optInt("uncertain", 0),
+                verified = it.optBoolean("verified", false),
             )
         }
     } catch (e: Exception) { emptyList() }
@@ -138,7 +141,8 @@ class Store(context: Context) {
             arr.put(JSONObject()
                 .put("time", it.time).put("labelId", it.labelId).put("labelName", it.labelName)
                 .put("batch", it.batch).put("mfg", it.mfg).put("bb", it.bb)
-                .put("count", it.count).put("note", it.note))
+                .put("count", it.count).put("note", it.note)
+                .put("requested", it.requested).put("uncertain", it.uncertain).put("verified", it.verified))
         }
         logFile.writeText(arr.toString())
     }

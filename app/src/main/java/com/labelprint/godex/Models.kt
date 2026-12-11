@@ -180,6 +180,8 @@ data class PrinterSettings(
     /** ^E 정지 위치. 음수면 보내지 않음(프린터 설정 유지). */
     val stopPosition: Int = -1,
     val invertBitmap: Boolean = false,
+    /** 한 장씩 보내고 찍힌 것을 확인한 뒤 다음 장을 보낸다. 멈춤·오류 때 실제 찍힌 장수를 정확히 센다. */
+    val countEach: Boolean = true,
     val driveFolderId: String = "16E_GTyJwjxE41ZNT6naiXq0V116jb3pp",
     val driveApiKey: String = "",
     /** 배치 목록 구글 시트 주소. 비우면 라벨 폴더 안의 시트를 찾는다. */
@@ -196,7 +198,14 @@ data class PrintLog(
     val batch: String,
     val mfg: String,
     val bb: String,
+    /** 실제로 찍힌 장수(한 장씩 확인한 경우). 한 번에 보낸 경우는 보낸 장수. */
     val count: Int,
     /** 보낸 뒤 프린터 상태 등. */
     val note: String = "",
+    /** 찍으려고 한 장수. */
+    val requested: Int = count,
+    /** 찍혔는지 아직 확인하지 못한 장수(0이나 1). */
+    val uncertain: Int = 0,
+    /** true면 한 장씩 확인하며 찍어서 count가 실제 장수. false면 한 번에 보내서 count는 보낸 장수. */
+    val verified: Boolean = false,
 )

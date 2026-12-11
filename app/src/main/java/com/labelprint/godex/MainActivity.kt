@@ -166,6 +166,12 @@ internal fun App(store: Store) {
         appScope.launch { syncSaved() }
     }
 
+    /** 같은 시각에 시작한 인쇄 기록을 고친다(이어서 찍은 장수, 확인한 장 등). */
+    fun updateLog(time: Long, change: (PrintLog) -> PrintLog) {
+        logs = logs.map { if (it.time == time) change(it) else it }
+        store.saveLog(logs)
+    }
+
     fun addLog(e: PrintLog) {
         logs = (logs + e).takeLast(5000)
         store.saveLog(logs)
@@ -228,6 +234,7 @@ internal fun App(store: Store) {
                     onRefreshBatches = { refreshBatches() },
                     onTemplate = { upsert(it) },
                     onPrinted = { addLog(it) },
+                    onLogUpdate = { time, change -> updateLog(time, change) },
                     onSettings = ::updateSettings,
                     onEditArea = { screen = Screen.Edit(t.id) },
                     onBack = { screen = Screen.Home },
@@ -527,6 +534,7 @@ internal fun SettingsScreen(s: PrinterSettings, onChange: (PrinterSettings) -> U
             else v.toIntOrNull()?.let { if (it in 0..99) onChange(current.copy(stopPosition = it)) }
         }
         Check("흑백 반전 (바탕이 검게 찍힐 때만 켜기)", s.invertBitmap) { onChange(s.copy(invertBitmap = it)) }
+        Check("한 장씩 확인하며 인쇄 (실제 찍힌 장수를 정확히 셈)", s.countEach) { onChange(s.copy(countEach = it)) }
 
         Section("Google Drive 폴더 (배치 시트를 찾을 때만 사용)")
         OutlinedTextField(
